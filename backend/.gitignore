@@ -1,0 +1,36 @@
+# === Dependencies ===
+node_modules/
+
+# === Environment ===
+.env
+.env*
+!.env.example
+# End of Environment
+
+# === Logs ===
+*.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+
+# === Runtime ===
+pids
+*.pid
+*.seed*
+
+# === IDE / Editor ===
+.vscode/
+.idea/
+*.swp
+*.swo
+*.suo
+
+# === OS ===
+.DS_Store # macOS
+Thumbs.db # Windows
+
+# === === === === 
+
+# === Build / Dist output (if you have a build step) ===
+dist/
+build/
