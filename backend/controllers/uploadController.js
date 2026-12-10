@@ -43,9 +43,14 @@ const uploadAvatar = async (req, res) => {
         // the image host is configured. Checking first would report a bad
         // upload as a server problem and hide the real mistake.
         if (!isConfigured()) {
+            // The person gets a sentence they can act on. The operator gets
+            // the real reason, in the server log where it belongs.
+            console.warn(
+                '[upload] refused: CLOUDINARY_CLOUD_NAME, CLOUDINARY_API_KEY and CLOUDINARY_API_SECRET are not set'
+            );
             return res.status(503).json({
                 message:
-                    'Photo uploads are not switched on yet. The server needs CLOUDINARY_CLOUD_NAME, CLOUDINARY_API_KEY and CLOUDINARY_API_SECRET.',
+                    'Photo uploads are not switched on yet. Try again later, or write to support and say what happened.',
             });
         }
 
@@ -60,14 +65,14 @@ const uploadAvatar = async (req, res) => {
     } catch (error) {
         if (error.code === 'CLOUDINARY_NOT_CONFIGURED') {
             return res.status(503).json({
-                message: 'Photo uploads are not configured on this server yet.',
+                message: 'Photo uploads are not switched on yet. Try again later, or write to support and say what happened.',
             });
         }
         if (error.code === 'UPLOAD_FAILED') {
-            return res.status(502).json({ message: 'The image host refused that photo. Try another one.' });
+            return res.status(502).json({ message: 'We could not save that photo. Try a different photo, or write to support and say what happened.' });
         }
         console.error('[api] Avatar upload failed:', error.message);
-        res.status(500).json({ message: 'Could not upload that photo' });
+        res.status(500).json({ message: 'We could not upload that photo. Check your photo and try again. If the problem stays, write to support and say what happened.' });
     }
 };
 

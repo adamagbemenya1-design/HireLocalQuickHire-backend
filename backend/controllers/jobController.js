@@ -13,6 +13,10 @@ const {
     toUserJSON,
 } = require('../utils/serialize');
 
+const cache = require('../utils/cache');
+const { readPage, pageMeta } = require('../utils/pagination');
+const { sendNewApplicationEmail, appUrl } = require('../services/mailer');
+
 // A job is only visible to the public while it is open AND not taken down
 // by moderation. Kept as one predicate so the board, the job page and the
 // apply endpoints can never disagree.
@@ -23,9 +27,11 @@ const PUBLIC_JOB_FILTER = { status: 'open', moderation: 'live' };
 const findJobWithEmployer = async (id, filter = {}) => {
     if (!mongoose.isValidObjectId(id)) return null;
 
+    // The employer's email is loaded so a new applicant can be announced by
+    // mail. It is never put in a response: toJobDetail exposes only the name.
     return Job.findOne({ _id: id, ...filter }).populate(
         'employer',
-        'name verified rating_avg review_count'
+        'name email verified rating_avg review_count'
     );
 };
 
@@ -65,19 +71,33 @@ const readJobFields = (body) => {
 // GET /api/jobs
 const getMyJobs = async (req, res) => {
     try {
-        const jobs = await Job.find({ employer: req.user.id }).sort({ createdAt: -1 });
+        const { page, limit, skip } = readPage(req.query, { defaultLimit: 20, maxLimit: 50 });
 
-        const withCounts = await Promise.all(
-            jobs.map(async (job) => {
-                const applicant_count = await Application.countDocuments({ job: job._id });
-                return toJobJSON(job, applicant_count);
-            })
-        );
+        const filter = { employer: req.user.id };
 
-        res.status(200).json({ jobs: withCounts });
+        const [jobs, total] = await Promise.all([
+            Job.find(filter).sort({ createdAt: -1 }).skip(skip).limit(limit),
+            Job.countDocuments(filter),
+        ]);
+
+        // One group-by for every applicant count, instead of one query per
+        // job. Ten jobs used to mean eleven database round trips.
+        const counts = jobs.length
+            ? await Application.aggregate([
+                  { $match: { job: { $in: jobs.map((job) => job._id) } } },
+                  { $group: { _id: '$job', n: { $sum: 1 } } },
+              ])
+            : [];
+
+        const byJob = new Map(counts.map((row) => [String(row._id), row.n]));
+
+        res.status(200).json({
+            jobs: jobs.map((job) => toJobJSON(job, byJob.get(String(job._id)) || 0)),
+            ...pageMeta(page, limit, total),
+        });
     } catch (error) {
         console.error('[api] Could not load your jobs:', error.message);
-        res.status(500).json({ message: 'Could not load your jobs' });
+        res.status(500).json({ message: 'We could not load your jobs right now. Check your connection and try again.' });
     }
 };
 
@@ -108,10 +128,13 @@ const createJob = async (req, res) => {
             employer: req.user.id,
         });
 
+        // The public board keeps a short cached answer; drop it now.
+        cache.clear('public:');
+
         res.status(201).json({ job: toJobJSON(job, 0) });
     } catch (error) {
         console.error('[api] Could not create the job:', error.message);
-        res.status(500).json({ message: 'Could not create the job' });
+        res.status(500).json({ message: 'We could not create the job. Check the details and try again. If the problem stays, write to support and say what happened.' });
     }
 };
 
@@ -158,12 +181,14 @@ const updateJob = async (req, res) => {
         if (status) job.status = status;
         await job.save();
 
+        cache.clear('public:');
+
         const applicant_count = await Application.countDocuments({ job: job._id });
 
         res.status(200).json({ job: toJobJSON(job, applicant_count) });
     } catch (error) {
         console.error('[api] Could not update the job:', error.message);
-        res.status(500).json({ message: 'Could not update the job' });
+        res.status(500).json({ message: 'We could not update the job. Check the details and try again. If the problem stays, write to support and say what happened.' });
     }
 };
 
@@ -185,9 +210,16 @@ const getJobApplications = async (req, res) => {
             return res.status(404).json({ message: 'Job not found' });
         }
 
-        const applications = await Application.find({ job: job._id })
-            .populate('seeker', 'name avatar_url rating_avg review_count')
-            .sort({ createdAt: -1 });
+        const { page, limit, skip } = readPage(req.query, { defaultLimit: 20, maxLimit: 50 });
+
+        const [applications, total] = await Promise.all([
+            Application.find({ job: job._id })
+                .populate('seeker', 'name avatar_url rating_avg review_count')
+                .sort({ createdAt: -1 })
+                .skip(skip)
+                .limit(limit),
+            Application.countDocuments({ job: job._id }),
+        ]);
 
         const shaped = applications.map((application) => ({
             ...toApplicationJSON(application),
@@ -198,10 +230,10 @@ const getJobApplications = async (req, res) => {
             seeker_reviews: application.seeker?.review_count || 0,
         }));
 
-        res.status(200).json({ applications: shaped });
+        res.status(200).json({ applications: shaped, ...pageMeta(page, limit, total) });
     } catch (error) {
         console.error('[api] Could not load the applicants:', error.message);
-        res.status(500).json({ message: 'Could not load the applicants' });
+        res.status(500).json({ message: 'We could not load the applicants right now. Check your connection and try again.' });
     }
 };
 
@@ -219,7 +251,7 @@ const getJob = async (req, res) => {
 
         res.status(200).json({ job: toJobDetail(job) });
     } catch (error) {
-        res.status(500).json({ message: 'Could not load the job' });
+        res.status(500).json({ message: 'We could not load that job right now. Check your connection and try again.' });
     }
 };
 
@@ -242,30 +274,72 @@ const applyToJob = async (req, res) => {
             return res.status(403).json({ message: 'Employer accounts cannot apply for roles' });
         }
 
-        const { name, phone, location, experience, message } = req.body || {};
+        const body = req.body || {};
 
-        if (!name || !String(name).trim()) {
+        // Trim and cap every field, so a long paste cannot fill the database
+        // and the employer reads a predictable line.
+        const name = String(body.name || '').trim().slice(0, 80);
+        const phone = String(body.phone || '').trim().slice(0, 30);
+        const location = String(body.location || '').trim().slice(0, 80);
+        const experience = String(body.experience || '').trim().slice(0, 120);
+        const message = String(body.message || '').trim().slice(0, 1000);
+        const email = String(body.email || '').trim().toLowerCase().slice(0, 254);
+
+        if (!name) {
             return res.status(400).json({ message: 'Please add your full name' });
         }
 
-        if (!phone || !String(phone).trim()) {
+        if (!phone) {
             return res.status(400).json({ message: 'Please add a phone number they can reach you on' });
         }
 
-        if (!location || !String(location).trim()) {
+        if (!location) {
             return res.status(400).json({ message: 'Please add the area you live in' });
+        }
+
+        // An email is optional, but a typo in one is not worth a bounce.
+        const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
+        if (email && !EMAIL_PATTERN.test(email)) {
+            return res.status(400).json({ message: 'Check the email address, it looks incomplete' });
+        }
+
+        const seekerId = req.user ? req.user.id : undefined;
+
+        // Without an account there is no unique index to lean on, so the same
+        // person tapping twice would send two applications. The number is the
+        // only identity a guest gives us, so match on it.
+        if (!seekerId) {
+            const samePerson = await Application.findOne({ job: job._id, phone });
+            if (samePerson) {
+                return res.status(409).json({
+                    message: 'You have already applied to this role from this number',
+                });
+            }
         }
 
         const application = await Application.create({
             job: job._id,
             // the account comes from the checked token, never from the body
-            seeker: req.user ? req.user.id : undefined,
-            name: String(name).trim(),
-            phone: String(phone).trim(),
-            location: String(location).trim(),
-            experience: experience || '',
-            message: message || '',
+            seeker: seekerId,
+            name,
+            phone,
+            email,
+            location,
+            experience,
+            message,
         });
+
+        // Tell the business. Sent in the background so a slow mail provider
+        // never delays the applicant's confirmation on screen.
+        if (job.employer?.email) {
+            sendNewApplicationEmail({
+                to: job.employer.email,
+                business: job.employer.name,
+                jobTitle: job.title,
+                applicant: name,
+                link: `${appUrl()}/dashboard`,
+            }).catch(() => {});
+        }
 
         res.status(201).json({ application: toApplicationJSON(application) });
     } catch (error) {
@@ -274,7 +348,7 @@ const applyToJob = async (req, res) => {
             return res.status(409).json({ message: 'You have already applied to this role' });
         }
         console.error('[api] Could not save the application:', error.message);
-        res.status(500).json({ message: 'Could not send your application' });
+        res.status(500).json({ message: 'We could not send your application. Check your connection and try again. If the problem stays, write to support and say what happened.' });
     }
 };
 
@@ -340,6 +414,16 @@ const applyAsMe = async (req, res) => {
             await User.updateOne({ _id: me._id }, { $set: { phone: number } });
         }
 
+        if (job.employer?.email) {
+            sendNewApplicationEmail({
+                to: job.employer.email,
+                business: job.employer.name,
+                jobTitle: job.title,
+                applicant: me.name,
+                link: `${appUrl()}/dashboard`,
+            }).catch(() => {});
+        }
+
         res.status(201).json({ application: toApplicationJSON(application) });
     } catch (error) {
         // The unique { job, seeker } index is the real duplicate check: two
@@ -348,7 +432,7 @@ const applyAsMe = async (req, res) => {
             return res.status(409).json({ message: 'You have already applied to this role' });
         }
         console.error('[api] Could not save the application:', error.message);
-        res.status(500).json({ message: 'Could not send your application' });
+        res.status(500).json({ message: 'We could not send your application. Check your connection and try again. If the problem stays, write to support and say what happened.' });
     }
 };
 
@@ -415,6 +499,8 @@ const createQuickJob = async (req, res) => {
             employer: employer._id,
         });
 
+        cache.clear('public:');
+
         res.status(201).json({
             job: toJobJSON(job, 0),
             token: signToken(employer),
@@ -422,7 +508,7 @@ const createQuickJob = async (req, res) => {
         });
     } catch (error) {
         console.error('[api] Could not create the quick job:', error.message);
-        res.status(500).json({ message: 'Could not create the job' });
+        res.status(500).json({ message: 'We could not create the job. Check the details and try again. If the problem stays, write to support and say what happened.' });
     }
 };
 

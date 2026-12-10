@@ -34,3 +34,5 @@ Thumbs.db # Windows
 # === Build / Dist output (if you have a build step) ===
 dist/
 build/
+# === Seeded account passwords ===
+scripts/seed-accounts.local.txt

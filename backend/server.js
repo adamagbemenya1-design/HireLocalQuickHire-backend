@@ -11,6 +11,8 @@ const helmet = require('helmet');
 const { rateLimit } = require('express-rate-limit');
 
 const connectDB = require('./config/db');
+const { startKeepAlive } = require('./services/keepAlive');
+const mail = require('./services/mailer');
 
 const app = express();
 
@@ -25,8 +27,22 @@ app.use(helmet());
 // Behind a host's proxy the caller's address arrives in X-Forwarded-For.
 // Only trust it when the deployment says so, otherwise a caller could
 // invent an address and slip past the rate limit below.
-if (process.env.TRUST_PROXY === '1') {
+//
+// This has to be right, not optional: on Render the connection comes from
+// the proxy itself, so without it every visitor shares one rate-limit
+// bucket and twenty tries from one person lock out everyone. Production
+// and Render turn it on automatically; TRUST_PROXY=0 turns it off again.
+const proxySetting =
+    process.env.TRUST_PROXY === '0'
+        ? false
+        : process.env.TRUST_PROXY === '1' ||
+          process.env.NODE_ENV === 'production' ||
+          Boolean(process.env.RENDER);
+
+if (proxySetting) {
     app.set('trust proxy', 1);
+} else if (process.env.NODE_ENV === 'production') {
+    console.warn('[api] Trust proxy is off: every caller shares one rate-limit bucket.');
 }
 
 // ------------------------------------------------------------
@@ -74,7 +90,7 @@ app.use((err, req, res, next) => {
         return res.status(413).json({ message: 'That request is too large.' });
     }
     if (err.type === 'entity.parse.failed') {
-        return res.status(400).json({ message: 'The request body was not valid JSON.' });
+        return res.status(400).json({ message: 'We could not read what you sent. Please try again.' });
     }
     return next(err);
 });
@@ -159,7 +175,7 @@ app.use('/api', (req, res, next) => {
     if (mongoose.connection.readyState !== 1) {
         return res.status(503).json({
             message:
-                'The backend is running but cannot reach the database. Allow this computer in MongoDB Atlas (Network Access) and make sure the cluster is not paused.',
+                'We are having trouble loading information right now. Please try again in a moment. If the problem stays, write to support and say what happened.',
         });
     }
     next();
@@ -191,12 +207,12 @@ app.use('/api/admin', adminRoutes);
 
 // Home route
 app.get('/', (req, res) => {
-    res.send('HireLocal Backend is working!');
+    res.send('HireLocal QuickHire is working.');
 });
 
 // A route that does not exist is a JSON 404, not Express's HTML page.
 app.use((req, res) => {
-    res.status(404).json({ message: 'That endpoint does not exist' });
+    res.status(404).json({ message: 'That page does not exist' });
 });
 
 // Any error a controller forgot to catch still answers in the API's shape.
@@ -204,18 +220,33 @@ app.use((req, res) => {
 // eslint-disable-next-line no-unused-vars
 app.use((err, req, res, next) => {
     console.error('[api] unhandled error:', err.message);
-    res.status(500).json({ message: 'Something went wrong on our side' });
+    res.status(500).json({ message: 'Something went wrong on our side. Try again in a moment. If the problem stays, write to support and say what happened.' });
 });
 
 let server;
 
 const startServer = async () => {
+    // Say this at boot, in the log someone actually reads, rather than
+    // letting a person find out from a reset link that never arrives.
+    if (!mail.isConfigured()) {
+        console.warn('--------------------------------------------------');
+        console.warn('EMAIL IS OFF: no password reset link and no notification');
+        console.warn('can be sent. Forget-password answers 503 until this is set.');
+        console.warn('Set SMTP_HOST, SMTP_PORT, SMTP_USER, SMTP_PASS and');
+        console.warn('MAIL_FROM to turn email on. See .env.example.');
+        console.warn('--------------------------------------------------');
+    }
+
     const connected = await connectDB();
 
     const PORT = process.env.PORT || 5000;
 
-    server = app.listen(PORT, () => {
+            server = app.listen(PORT, () => {
         console.log(`Server is running on port ${PORT}`);
+
+        // Optional self-ping, so a free host does not sleep mid-day.
+        // See services/keepAlive.js for the outside ping that wakes it.
+        startKeepAlive();
 
         if (!connected) {
             console.log('--------------------------------------------------');

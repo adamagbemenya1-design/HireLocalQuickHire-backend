@@ -125,5 +125,12 @@ jobSchema.index({ employer: 1, createdAt: -1 });
 jobSchema.index({ status: 1, createdAt: -1 });
 jobSchema.index({ moderation: 1, status: 1 });
 
+// Full-text search for the board and the share page, so a search for
+// "carpenter osu" reads an index instead of scanning every job.
+jobSchema.index(
+    { title: 'text', description: 'text', location: 'text', category: 'text' },
+    { weights: { title: 6, category: 3, location: 2, description: 1 }, name: 'job_text' }
+);
+
 module.exports = mongoose.model('Job', jobSchema);
 module.exports.CATEGORIES = CATEGORIES;

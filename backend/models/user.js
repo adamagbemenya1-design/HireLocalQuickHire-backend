@@ -129,6 +129,23 @@ const userSchema = new mongoose.Schema(
             type: Number,
             default: 0,
         },
+
+        // ---------------------------------------------------------------
+        //  Password reset
+        //  Only the hash of the token is stored, so a copy of the database
+        //  cannot be used to reset anyone's password. `select: false` keeps
+        //  both fields out of every normal query.
+        // ---------------------------------------------------------------
+        reset_token_hash: {
+            type: String,
+            default: null,
+            select: false,
+        },
+        reset_expires_at: {
+            type: Date,
+            default: null,
+            select: false,
+        },
     },
     {
         timestamps: true, // adds createdAt and updatedAt
@@ -139,6 +156,13 @@ const userSchema = new mongoose.Schema(
 userSchema.index({ role: 1, suspended: 1 });
 userSchema.index({ skills: 1 });
 userSchema.index({ area: 1 });
+
+// Full-text search over a worker's name, area, bio and skills, used by
+// GET /api/public/workers?q=. MongoDB allows one text index per collection.
+userSchema.index(
+    { name: 'text', area: 'text', bio: 'text', skills: 'text' },
+    { weights: { name: 5, skills: 4, area: 2, bio: 1 }, name: 'worker_text' }
+);
 
 // ========================================
 //  2. HASH THE PASSWORD BEFORE SAVING

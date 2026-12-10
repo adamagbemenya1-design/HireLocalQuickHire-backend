@@ -26,7 +26,7 @@ const getSummary = async (req, res) => {
         });
     } catch (error) {
         console.error('[api] Could not load your dashboard summary:', error.message);
-        res.status(500).json({ message: 'Could not load your dashboard summary' });
+        res.status(500).json({ message: 'We could not load your dashboard right now. Check your connection and try again.' });
     }
 };
 

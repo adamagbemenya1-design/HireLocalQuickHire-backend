@@ -61,7 +61,7 @@ const getStats = async (req, res) => {
         });
     } catch (error) {
         console.error('[admin] Could not load the overview:', error.message);
-        res.status(500).json({ message: 'Could not load the overview' });
+        res.status(500).json({ message: 'We could not load the overview right now. Check your connection and try again.' });
     }
 };
 
@@ -96,7 +96,7 @@ const getUsers = async (req, res) => {
         res.status(200).json({ users: users.map(toUserJSON), total, page, pages: Math.ceil(total / limit) });
     } catch (error) {
         console.error('[admin] Could not load the users:', error.message);
-        res.status(500).json({ message: 'Could not load the users' });
+        res.status(500).json({ message: 'We could not load the users right now. Check your connection and try again.' });
     }
 };
 
@@ -148,7 +148,7 @@ const updateUser = async (req, res) => {
         res.status(200).json({ message: 'Account updated', user: toUserJSON(user) });
     } catch (error) {
         console.error('[admin] Could not update the account:', error.message);
-        res.status(500).json({ message: 'Could not update the account' });
+        res.status(500).json({ message: 'We could not update that account. Try again. If the problem stays, write to support and say what happened.' });
     }
 };
 
@@ -171,7 +171,7 @@ const deleteUser = async (req, res) => {
         if (!user) return res.status(404).json({ message: 'User not found' });
 
         if (user.role === 'admin') {
-            return res.status(400).json({ message: 'Remove another admin only through the database' });
+            return res.status(400).json({ message: 'Ask support to remove another admin account' });
         }
 
         const jobs = await Job.find({ employer: user._id }).select('_id');
@@ -188,7 +188,7 @@ const deleteUser = async (req, res) => {
         res.status(200).json({ message: 'Account removed' });
     } catch (error) {
         console.error('[admin] Could not remove the account:', error.message);
-        res.status(500).json({ message: 'Could not remove the account' });
+        res.status(500).json({ message: 'We could not remove that account. Try again. If the problem stays, write to support and say what happened.' });
     }
 };
 
@@ -232,7 +232,7 @@ const getJobs = async (req, res) => {
         res.status(200).json({ jobs: shaped, total, page, pages: Math.ceil(total / limit) });
     } catch (error) {
         console.error('[admin] Could not load the jobs:', error.message);
-        res.status(500).json({ message: 'Could not load the jobs' });
+        res.status(500).json({ message: 'We could not load the jobs right now. Check your connection and try again.' });
     }
 };
 
@@ -261,7 +261,7 @@ const moderateJob = async (req, res) => {
         res.status(200).json({ message: 'Job updated', job: toJobJSON(job) });
     } catch (error) {
         console.error('[admin] Could not moderate the job:', error.message);
-        res.status(500).json({ message: 'Could not moderate the job' });
+        res.status(500).json({ message: 'We could not update that job. Try again. If the problem stays, write to support and say what happened.' });
     }
 };
 
@@ -334,7 +334,7 @@ const getReports = async (req, res) => {
         res.status(200).json({ reports: shaped, total, page, pages: Math.ceil(total / limit) });
     } catch (error) {
         console.error('[admin] Could not load the reports:', error.message);
-        res.status(500).json({ message: 'Could not load the reports' });
+        res.status(500).json({ message: 'We could not load the reports right now. Check your connection and try again.' });
     }
 };
 
@@ -365,7 +365,7 @@ const updateReport = async (req, res) => {
         res.status(200).json({ message: 'Report updated', status: report.status });
     } catch (error) {
         console.error('[admin] Could not update the report:', error.message);
-        res.status(500).json({ message: 'Could not update the report' });
+        res.status(500).json({ message: 'We could not update that report. Try again. If the problem stays, write to support and say what happened.' });
     }
 };
 

@@ -75,7 +75,7 @@ const createReport = async (req, res) => {
             return res.status(409).json({ message: 'You have already reported this' });
         }
         console.error('[api] Could not save the report:', error.message);
-        res.status(500).json({ message: 'Could not save the report' });
+        res.status(500).json({ message: 'We could not save your report. Try again. If the problem stays, write to support and say what happened.' });
     }
 };
 

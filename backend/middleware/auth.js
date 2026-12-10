@@ -59,7 +59,7 @@ const protect = async (req, res, next) => {
         next();
     } catch (error) {
         console.error('[auth] could not load the account:', error.message);
-        return res.status(500).json({ message: 'Could not check your account' });
+        return res.status(500).json({ message: 'We could not check your account right now. Check your connection and try again.' });
     }
 };
 

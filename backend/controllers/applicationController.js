@@ -8,6 +8,10 @@ const Review = require('../models/review');
 const { EMPLOYER_SETTABLE } = require('../models/application');
 const { toApplicationJSON, toReviewJSON } = require('../utils/serialize');
 
+const cache = require('../utils/cache');
+const { readPage, pageMeta } = require('../utils/pagination');
+const { sendOfferEmail, appUrl } = require('../services/mailer');
+
 // Load one application and the job that owns it. Every route below needs
 // both: the job says who the employer is, the application says who applied.
 const loadApplication = async (id) => {
@@ -71,7 +75,7 @@ const updateApplicationStatus = async (req, res) => {
         res.status(200).json({ application: toApplicationJSON(application) });
     } catch (error) {
         console.error('[api] Could not update the applicant:', error.message);
-        res.status(500).json({ message: 'Could not update the applicant' });
+        res.status(500).json({ message: 'We could not update that applicant. Try again. If the problem stays, write to support and say what happened.' });
     }
 };
 
@@ -118,10 +122,35 @@ const sendOffer = async (req, res) => {
 
         await application.save();
 
+        // Tell the worker an offer is waiting. A guest applicant has no
+        // account, so the address on the application is the one we use.
+        let seekerEmail = application.email || '';
+        if (!seekerEmail && application.seeker) {
+            const seeker = await User.findById(application.seeker).select('email');
+            seekerEmail = seeker?.email || '';
+        }
+
+        // The job's employer is an id here, not a document: load the name
+        // that the email says "who sent this".
+        const employer = await User.findById(application.job.employer).select('name');
+
+        if (seekerEmail) {
+            sendOfferEmail({
+                to: seekerEmail,
+                name: application.name,
+                business: employer?.name || 'The business',
+                jobTitle: application.job.title,
+                pay: application.offer.pay,
+                startDate: application.offer.start_date,
+                note: application.offer.note,
+                link: `${appUrl()}/find-work`,
+            }).catch(() => {});
+        }
+
         res.status(200).json({ message: 'Offer sent', application: toApplicationJSON(application) });
     } catch (error) {
         console.error('[api] Could not send the offer:', error.message);
-        res.status(500).json({ message: 'Could not send the offer' });
+        res.status(500).json({ message: 'We could not send the offer. Try again. If the problem stays, write to support and say what happened.' });
     }
 };
 
@@ -159,7 +188,7 @@ const respondToOffer = async (req, res) => {
         });
     } catch (error) {
         console.error('[api] Could not answer the offer:', error.message);
-        res.status(500).json({ message: 'Could not answer the offer' });
+        res.status(500).json({ message: 'We could not answer the offer. Try again. If the problem stays, write to support and say what happened.' });
     }
 };
 
@@ -190,10 +219,12 @@ const confirmHire = async (req, res) => {
         application.hired_at = new Date();
         await application.save();
 
+        cache.clear('public:');
+
         res.status(200).json({ message: 'Hire confirmed', application: toApplicationJSON(application) });
     } catch (error) {
         console.error('[api] Could not confirm the hire:', error.message);
-        res.status(500).json({ message: 'Could not confirm the hire' });
+        res.status(500).json({ message: 'We could not confirm the hire. Try again. If the problem stays, write to support and say what happened.' });
     }
 };
 
@@ -221,10 +252,12 @@ const completeEngagement = async (req, res) => {
         application.completed_at = new Date();
         await application.save();
 
+        cache.clear('public:');
+
         res.status(200).json({ message: 'Marked as complete', application: toApplicationJSON(application) });
     } catch (error) {
         console.error('[api] Could not complete the engagement:', error.message);
-        res.status(500).json({ message: 'Could not complete the engagement' });
+        res.status(500).json({ message: 'We could not finish that step. Try again. If the problem stays, write to support and say what happened.' });
     }
 };
 
@@ -299,7 +332,7 @@ const reviewEngagement = async (req, res) => {
             return res.status(409).json({ message: 'You have already reviewed this engagement' });
         }
         console.error('[api] Could not save the review:', error.message);
-        res.status(500).json({ message: 'Could not save the review' });
+        res.status(500).json({ message: 'We could not save your review. Try again. If the problem stays, write to support and say what happened.' });
     }
 };
 
@@ -310,13 +343,22 @@ const reviewEngagement = async (req, res) => {
 // `seeker` is always taken from the token, so this can only return your own.
 const getMyApplications = async (req, res) => {
     try {
-        const applications = await Application.find({ seeker: req.user.id })
-            .populate({
-                path: 'job',
-                select: 'title location job_type pay status employer',
-                populate: { path: 'employer', select: 'name verified' },
-            })
-            .sort({ createdAt: -1 });
+        const { page, limit, skip } = readPage(req.query, { defaultLimit: 30, maxLimit: 50 });
+
+        const filter = { seeker: req.user.id };
+
+        const [applications, total] = await Promise.all([
+            Application.find(filter)
+                .populate({
+                    path: 'job',
+                    select: 'title location job_type pay status employer',
+                    populate: { path: 'employer', select: 'name verified' },
+                })
+                .sort({ createdAt: -1 })
+                .skip(skip)
+                .limit(limit),
+            Application.countDocuments(filter),
+        ]);
 
         const mine = applications.map((application) => ({
             ...toApplicationJSON(application),
@@ -333,10 +375,10 @@ const getMyApplications = async (req, res) => {
             job_status: application.job ? application.job.status : 'closed',
         }));
 
-        res.status(200).json({ applications: mine });
+        res.status(200).json({ applications: mine, ...pageMeta(page, limit, total) });
     } catch (error) {
         console.error('[api] Could not load your applications:', error.message);
-        res.status(500).json({ message: 'Could not load your applications' });
+        res.status(500).json({ message: 'We could not load your applications right now. Check your connection and try again.' });
     }
 };
 
@@ -346,16 +388,25 @@ const getMyApplications = async (req, res) => {
 // GET /api/my/offers
 const getMyOffers = async (req, res) => {
     try {
-        const applications = await Application.find({
+        const { page, limit, skip } = readPage(req.query, { defaultLimit: 30, maxLimit: 50 });
+
+        const filter = {
             seeker: req.user.id,
             status: { $in: ['offer_sent', 'offer_accepted', 'offer_declined'] },
-        })
-            .populate({
-                path: 'job',
-                select: 'title location pay employer',
-                populate: { path: 'employer', select: 'name' },
-            })
-            .sort({ updatedAt: -1 });
+        };
+
+        const [applications, total] = await Promise.all([
+            Application.find(filter)
+                .populate({
+                    path: 'job',
+                    select: 'title location pay employer',
+                    populate: { path: 'employer', select: 'name' },
+                })
+                .sort({ updatedAt: -1 })
+                .skip(skip)
+                .limit(limit),
+            Application.countDocuments(filter),
+        ]);
 
         const offers = applications.map((application) => ({
             ...toApplicationJSON(application),
@@ -364,10 +415,10 @@ const getMyOffers = async (req, res) => {
             location: application.job?.location || '',
         }));
 
-        res.status(200).json({ offers });
+        res.status(200).json({ offers, ...pageMeta(page, limit, total) });
     } catch (error) {
         console.error('[api] Could not load your offers:', error.message);
-        res.status(500).json({ message: 'Could not load your offers' });
+        res.status(500).json({ message: 'We could not load your offers right now. Check your connection and try again.' });
     }
 };
 
@@ -388,7 +439,7 @@ const getWorkerReviews = async (req, res) => {
 
         res.status(200).json({ reviews: reviews.map(toReviewJSON) });
     } catch (error) {
-        res.status(500).json({ message: 'Could not load the reviews' });
+        res.status(500).json({ message: 'We could not load the reviews right now. Check your connection and try again.' });
     }
 };
 

@@ -7,6 +7,20 @@ const Review = require('../models/review');
 
 const { toJobDetail, toPublicWorker, toReviewJSON } = require('../utils/serialize');
 
+const cache = require('../utils/cache');
+const { readPage, pageMeta } = require('../utils/pagination');
+
+// How long a public answer is reused. Short enough that a newly posted job
+// shows up quickly, long enough that a burst of visitors costs one query.
+const PUBLIC_CACHE_MS = Math.max(0, Number(process.env.PUBLIC_CACHE_SECONDS) || 20) * 1000;
+
+// Tell the browser and the CDN the same thing.
+const cacheHeaders = (res) => {
+    if (PUBLIC_CACHE_MS > 0) {
+        res.set('Cache-Control', `public, max-age=${Math.floor(PUBLIC_CACHE_MS / 1000)}, stale-while-revalidate=40`);
+    }
+};
+
 // These endpoints are the public board: no token, no filters.
 // They return only what a visitor may see - never emails, phones or
 // applicant messages - so the home page can stay fully public.
@@ -17,15 +31,41 @@ const { toJobDetail, toPublicWorker, toReviewJSON } = require('../utils/serializ
 // GET /api/public/jobs
 const getPublicJobs = async (req, res) => {
     try {
-        const jobs = await Job.find({ status: 'open', moderation: 'live' })
-            .populate('employer', 'name verified rating_avg review_count')
-            .sort({ createdAt: -1 })
-            .limit(24);
+        const { page, limit, skip } = readPage(req.query, { defaultLimit: 24, maxLimit: 48 });
+        const q = String(req.query.q || '').trim().slice(0, 80);
 
-        res.status(200).json({ jobs: jobs.map(toJobDetail) });
+        const key = `public:jobs:${page}:${limit}:${q.toLowerCase()}`;
+        const cached = cache.get(key);
+        if (cached) {
+            cacheHeaders(res);
+            return res.status(200).json(cached);
+        }
+
+        const filter = { status: 'open', moderation: 'live' };
+        // A text search uses the index on the job model instead of a scan.
+        if (q) filter.$text = { $search: q };
+
+        const [jobs, total] = await Promise.all([
+            Job.find(filter)
+                .populate('employer', 'name verified rating_avg review_count')
+                .sort({ createdAt: -1 })
+                .skip(skip)
+                .limit(limit),
+            Job.countDocuments(filter),
+        ]);
+
+        const payload = {
+            jobs: jobs.map(toJobDetail),
+            ...pageMeta(page, limit, total),
+        };
+
+        cache.set(key, payload, PUBLIC_CACHE_MS);
+        cacheHeaders(res);
+
+        res.status(200).json(payload);
     } catch (error) {
         console.error('[api] Could not load the open roles:', error.message);
-        res.status(500).json({ message: 'Could not load the open roles' });
+        res.status(500).json({ message: 'We could not load the open roles right now. Check your connection and try again.' });
     }
 };
 
@@ -37,14 +77,28 @@ const getPublicJobs = async (req, res) => {
 // platform works, and the strip should keep showing it.
 const getPublicHired = async (req, res) => {
     try {
-        const applications = await Application.find({ status: { $in: ['hired', 'completed'] } })
+        const { page, limit, skip } = readPage(req.query, { defaultLimit: 24, maxLimit: 48 });
+
+        const key = `public:hired:${page}:${limit}`;
+        const cached = cache.get(key);
+        if (cached) {
+            cacheHeaders(res);
+            return res.status(200).json(cached);
+        }
+
+        const filter = { status: { $in: ['hired', 'completed'] } };
+
+        const applications = await Application.find(filter)
             .populate({
                 path: 'job',
                 select: 'title employer',
                 populate: { path: 'employer', select: 'name' },
             })
             .sort({ updatedAt: -1 })
-            .limit(24);
+            .skip(skip)
+            .limit(limit);
+
+        const total = await Application.countDocuments(filter);
 
         const hired = applications.map((application) => ({
             id: application._id.toString(),
@@ -55,10 +109,15 @@ const getPublicHired = async (req, res) => {
             created_at: application.completed_at || application.hired_at || application.updatedAt,
         }));
 
-        res.status(200).json({ hired });
+        const payload = { hired, ...pageMeta(page, limit, total) };
+
+        cache.set(key, payload, PUBLIC_CACHE_MS);
+        cacheHeaders(res);
+
+        res.status(200).json(payload);
     } catch (error) {
         console.error('[api] Could not load the recent hires:', error.message);
-        res.status(500).json({ message: 'Could not load the recent hires' });
+        res.status(500).json({ message: 'We could not load the recent hires right now. Check your connection and try again.' });
     }
 };
 
@@ -75,32 +134,61 @@ const escapeRegex = (value) => String(value).replace(/[.*+?^${}()|[\]\\]/g, '\\$
 const getPublicWorkers = async (req, res) => {
     try {
         const { skill, area, q } = req.query;
+        const { page, limit, skip } = readPage(req.query, { defaultLimit: 30, maxLimit: 60 });
 
-        const filter = { role: 'jobseeker', suspended: { $ne: true } };
+        const term = (value) => String(value || '').trim().slice(0, 60);
+        const skillTerm = term(skill);
+        const areaTerm = term(area);
+        const query = term(q);
 
-        if (skill && String(skill).trim()) {
+        const key = `public:workers:${page}:${limit}:${skillTerm.toLowerCase()}:${areaTerm.toLowerCase()}:${query.toLowerCase()}`;
+        const cached = cache.get(key);
+        if (cached) {
+            cacheHeaders(res);
+            return res.status(200).json(cached);
+        }
+
+        // Every job seeker who did not hide or get suspended is shown. A
+        // profile with no photo still counts: the cards draw the person's
+        // initials in place of a picture, so nobody is left out of the list.
+        const filter = {
+            role: 'jobseeker',
+            suspended: { $ne: true },
+        };
+
+        if (skillTerm) {
             // Case-insensitive partial match on any skill in the list.
-            filter.skills = new RegExp(escapeRegex(String(skill).trim()), 'i');
+            filter.skills = new RegExp(escapeRegex(skillTerm), 'i');
         }
 
-        if (area && String(area).trim()) {
-            filter.area = new RegExp(escapeRegex(String(area).trim()), 'i');
+        if (areaTerm) {
+            filter.area = new RegExp(escapeRegex(areaTerm), 'i');
         }
 
-        if (q && String(q).trim()) {
-            const term = new RegExp(escapeRegex(String(q).trim()), 'i');
-            filter.$or = [{ name: term }, { bio: term }, { skills: term }];
+        // The free-text box reads the text index. A short word like "osu"
+        // still works because the whole word is indexed.
+        if (query) {
+            filter.$text = { $search: query };
         }
 
-        const workers = await User.find(filter)
-            .select('name area skills availability bio avatar_url rating_avg review_count createdAt')
-            .sort({ rating_avg: -1, createdAt: -1 })
-            .limit(30);
+        const [workers, total] = await Promise.all([
+            User.find(filter)
+                .select('name area skills availability bio avatar_url rating_avg review_count createdAt')
+                .sort({ rating_avg: -1, createdAt: -1 })
+                .skip(skip)
+                .limit(limit),
+            User.countDocuments(filter),
+        ]);
 
-        res.status(200).json({ workers: workers.map(toPublicWorker) });
+        const payload = { workers: workers.map(toPublicWorker), ...pageMeta(page, limit, total) };
+
+        cache.set(key, payload, PUBLIC_CACHE_MS);
+        cacheHeaders(res);
+
+        res.status(200).json(payload);
     } catch (error) {
         console.error('[api] Could not load the workers:', error.message);
-        res.status(500).json({ message: 'Could not load the workers' });
+        res.status(500).json({ message: 'We could not load the workers right now. Check your connection and try again.' });
     }
 };
 
@@ -137,7 +225,7 @@ const getPublicWorker = async (req, res) => {
         });
     } catch (error) {
         console.error('[api] Could not load that worker:', error.message);
-        res.status(500).json({ message: 'Could not load that worker' });
+        res.status(500).json({ message: 'We could not load that worker right now. Check your connection and try again.' });
     }
 };
 
