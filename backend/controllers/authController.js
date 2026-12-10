@@ -8,7 +8,7 @@ const jwt = require('jsonwebtoken');
 const crypto = require('crypto');
 
 // Import the mail sender and the public app address
-const { sendPasswordResetEmail, appUrl, isConfigured } = require('../services/mailer');
+const { sendWelcomeEmail, sendPasswordResetEmail, appUrl, isConfigured } = require('../services/mailer');
 
 // Import the shared response shape
 const { toUserJSON } = require('../utils/serialize');
@@ -105,6 +105,9 @@ const registerUser = async (req, res) => {
             area: typeof area === 'string' ? area.trim() : '',
             availability: role === 'jobseeker' ? toList(availability) : [],
         });
+
+        // Sent in the background: signup must not wait on the mail provider.
+        sendWelcomeEmail({ to: user.email, name: user.name, role: user.role }).catch(() => {});
 
         res.status(201).json({
             message: 'Account created successfully',

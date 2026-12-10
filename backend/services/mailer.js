@@ -98,6 +98,29 @@ const button = (href, label) => `
 </p>
 <p style="margin:0;font-size:12px;color:#8a7c70;word-break:break-all">${href}</p>`;
 
+// A new account hears that it is ready.
+const sendWelcomeEmail = ({ to, name, role }) => {
+    const link = `${appUrl()}${role === 'employer' ? '/dashboard' : '/find-work'}`;
+    const nextStep =
+        role === 'employer'
+            ? 'Post your first job and find local workers.'
+            : 'Find local work and complete your profile.';
+
+    return sendMail({
+        to,
+        subject: 'Welcome to HireLocal QuickHire',
+        text: `Hello ${name || 'there'},\n\nWelcome to HireLocal QuickHire. Your account is ready.\n\n${nextStep}\n\nOpen the app:\n${link}\n`,
+        html: layout(
+            'Welcome to HireLocal QuickHire',
+            `<p style="font-size:14px;color:#4a3d33;line-height:1.6">Hello ${
+                name ? escapeHtml(name) : 'there'
+            }, your account is ready.</p>
+             <p style="font-size:14px;color:#4a3d33;line-height:1.6">${escapeHtml(nextStep)}</p>
+             ${button(link, 'Open HireLocal')}`
+        ),
+    });
+};
+
 // The link a person clicks when they forgot their password.
 const sendPasswordResetEmail = ({ to, name, link }) =>
     sendMail({
@@ -157,6 +180,7 @@ module.exports = {
     isConfigured,
     appUrl,
     sendMail,
+    sendWelcomeEmail,
     sendPasswordResetEmail,
     sendNewApplicationEmail,
     sendOfferEmail,
